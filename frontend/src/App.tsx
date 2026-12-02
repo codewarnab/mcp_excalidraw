@@ -18,6 +18,8 @@ import type {
 import { convertMermaidToExcalidraw, DEFAULT_MERMAID_CONFIG } from './utils/mermaidConverter'
 import { cleanElementForExcalidraw, prepareServerScene, assertScenePreserved } from './utils/scene'
 import { preloadCanvasFonts } from './utils/fonts'
+import { CanvasToolbar } from './CanvasToolbar'
+import { PagesMenu, BOARD_BASE } from './PagesMenu'
 import type { ServerElement } from './utils/scene'
 import type { MermaidConfig } from '@excalidraw/mermaid-to-excalidraw'
 
@@ -85,6 +87,8 @@ interface ExportImageOptions {
 
 interface WebSocketMessage {
   type: string;
+  // Server scene revision after this message (see canvasRevision on the server).
+  revision?: number;
   format?: 'png' | 'svg';
   background?: boolean;
   options?: ExportImageOptions;
@@ -114,6 +118,7 @@ interface ApiResponse {
   count?: number;
   error?: string;
   message?: string;
+  revision?: number;
 }
 
 type SyncStatus = 'idle' | 'syncing' | 'success' | 'error';
@@ -124,6 +129,7 @@ const SCENE_MUTATIONS = new Set([
 ]);
 // Excalidraw hides its theme toggle once the theme prop is set.
 const UI_OPTIONS = { canvasActions: { toggleTheme: true } };
+
 
 function App(): JSX.Element {
   const [excalidrawAPI, setExcalidrawAPI] = useState<ExcalidrawAPIRefValue | null>(null)
@@ -165,6 +171,12 @@ function App(): JSX.Element {
   // every re-render, including the one each sync causes, so autosync only
   // runs when the scene differs from this.
   const serverSceneHashRef = useRef<number | null>(null)
+  // Server revision of the scene this tab shows. Sent with each sync so the
+  // server can refuse to overwrite changes this tab has not seen.
+  const sceneRevisionRef = useRef<number | null>(null)
+  const rememberRevision = (revision: unknown): void => {
+    sceneRevisionRef.current = typeof revision === 'number' ? revision : null
+  }
   // Image files the server already holds, so each sync uploads only new ones
   const serverFileIdsRef = useRef<Set<string>>(new Set())
   const lastReportedSelectionRef = useRef<string>('')
@@ -310,13 +322,13 @@ function App(): JSX.Element {
     if (!excalidrawAPIRef.current) return
     const generation = pauseSceneSync()
     try {
-      const response = await fetch('/api/elements', { signal: AbortSignal.timeout(10000) })
+      const response = await fetch(BOARD_BASE + '/api/elements', { signal: AbortSignal.timeout(10000) })
       const result: ApiResponse = await response.json()
       if (generation !== sceneGenerationRef.current) return
       if (!response.ok || !result.success || !Array.isArray(result.elements)) {
         throw new Error(result.error || 'Invalid scene response')
       }
-      const filesResponse = await fetch('/api/files', { signal: AbortSignal.timeout(10000) })
+      const filesResponse = await fetch(BOARD_BASE + '/api/files', { signal: AbortSignal.timeout(10000) })
       const filesResult = await filesResponse.json() as ApiResponse
       if (generation !== sceneGenerationRef.current) return
       if (!filesResponse.ok || !filesResult.files) {
@@ -325,6 +337,7 @@ function App(): JSX.Element {
       await preloadCanvasFonts()
       if (generation !== sceneGenerationRef.current) return
       applyServerScene(result.elements.map(cleanElementForExcalidraw), generation, filesResult.files)
+      rememberRevision(result.revision)
     } catch (error) {
       failSceneLoad(error, generation)
     }
@@ -341,7 +354,7 @@ function App(): JSX.Element {
     }
 
     const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:'
-    const wsUrl = `${protocol}//${window.location.host}`
+    const wsUrl = `${protocol}//${window.location.host}${BOARD_BASE}`
 
     const socket = new WebSocket(wsUrl)
     websocketRef.current = socket
@@ -483,8 +496,14 @@ function App(): JSX.Element {
           break
 
         case 'elements_synced':
-          console.log(`Sync confirmed by server: ${data.count} elements`)
-          // Sync confirmation already handled by HTTP response
+          // The message has no elements. If another tab synced, this tab's
+          // scene is now old, so load the full scene. Our own sync is handled
+          // by its HTTP response, and a tab that is loading or failed keeps
+          // its own recovery path.
+          if (sceneLoadStatusRef.current === 'ready' && !syncInFlightRef.current &&
+              data.revision !== sceneRevisionRef.current) {
+            void loadExistingElements()
+          }
           break
 
         case 'sync_status':
@@ -542,7 +561,7 @@ function App(): JSX.Element {
                   exportingFrame
                 })
                 const svgString = new XMLSerializer().serializeToString(svg)
-                await fetch('/api/export/image/result', {
+                await fetch(BOARD_BASE + '/api/export/image/result', {
                   method: 'POST',
                   headers: { 'Content-Type': 'application/json' },
                   body: JSON.stringify({
@@ -568,7 +587,7 @@ function App(): JSX.Element {
                     if (!base64) {
                       throw new Error('Could not extract base64 data from result')
                     }
-                    await fetch('/api/export/image/result', {
+                    await fetch(BOARD_BASE + '/api/export/image/result', {
                       method: 'POST',
                       headers: { 'Content-Type': 'application/json' },
                       body: JSON.stringify({
@@ -579,7 +598,7 @@ function App(): JSX.Element {
                     })
                   } catch (readerError) {
                     console.error('Image export (FileReader) failed:', readerError)
-                    await fetch('/api/export/image/result', {
+                    await fetch(BOARD_BASE + '/api/export/image/result', {
                       method: 'POST',
                       headers: { 'Content-Type': 'application/json' },
                       body: JSON.stringify({
@@ -591,7 +610,7 @@ function App(): JSX.Element {
                 }
                 reader.onerror = async () => {
                   console.error('FileReader error:', reader.error)
-                  await fetch('/api/export/image/result', {
+                  await fetch(BOARD_BASE + '/api/export/image/result', {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
                     body: JSON.stringify({
@@ -604,7 +623,7 @@ function App(): JSX.Element {
               }
             } catch (exportError) {
               console.error('Image export failed:', exportError)
-              await fetch('/api/export/image/result', {
+              await fetch(BOARD_BASE + '/api/export/image/result', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({
@@ -673,7 +692,7 @@ function App(): JSX.Element {
                 }
               }
 
-              await fetch('/api/viewport/result', {
+              await fetch(BOARD_BASE + '/api/viewport/result', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({
@@ -684,7 +703,7 @@ function App(): JSX.Element {
               })
             } catch (viewportError) {
               console.error('Viewport control failed:', viewportError)
-              await fetch('/api/viewport/result', {
+              await fetch(BOARD_BASE + '/api/viewport/result', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({
@@ -740,6 +759,9 @@ function App(): JSX.Element {
 
         default:
           console.log('Unknown WebSocket message type:', data.type)
+      }
+      if (data.type === 'initial_elements' || data.type === 'canvas_cleared' || SCENE_MUTATIONS.has(data.type)) {
+        rememberRevision(data.revision)
       }
     } catch (error) {
       console.error('Error processing WebSocket message:', error, data)
@@ -813,7 +835,7 @@ function App(): JSX.Element {
       const newFiles = Object.values(api.getFiles()).filter(file =>
         usedFileIds.has(file.id) && file.dataURL && !serverFileIdsRef.current.has(file.id))
       for (const file of newFiles) {
-        const fileResponse = await fetch('/api/files', {
+        const fileResponse = await fetch(BOARD_BASE + '/api/files', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ files: [{
@@ -828,20 +850,22 @@ function App(): JSX.Element {
       const backendElements = activeElements.map(convertToBackendFormat)
 
       // 4. Send to backend
-      const response = await fetch('/api/elements/sync', {
+      const response = await fetch(BOARD_BASE + '/api/elements/sync', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
         },
         body: JSON.stringify({
           elements: backendElements,
-          timestamp: new Date().toISOString()
+          timestamp: new Date().toISOString(),
+          baseRevision: sceneRevisionRef.current ?? undefined
         })
       })
 
       if (response.ok) {
         const result: ApiResponse = await response.json()
         serverSceneHashRef.current = syncedHash
+        rememberRevision(result.revision)
         setLastSyncTime(new Date())
         console.log(`Sync successful: ${result.count} elements synced`)
 
@@ -850,6 +874,12 @@ function App(): JSX.Element {
           // Reset status after 2 seconds
           setTimeout(() => setSyncStatus('idle'), 2000)
         }
+      } else if (response.status === 409) {
+        // This tab missed a change. Saving would erase it, so show the
+        // server's scene instead.
+        console.warn('Sync refused: the canvas changed on the server. Reloading the scene.')
+        if (!silent) setSyncStatus('error')
+        void loadExistingElements()
       } else {
         const error: ApiResponse = await response.json()
         console.error('Sync failed:', error.error)
@@ -895,9 +925,10 @@ function App(): JSX.Element {
 
   const clearCanvas = async (): Promise<void> => {
     if (!canSyncScene()) return
+    if (!window.confirm('Clear the canvas? This deletes every element for all viewers.')) return
     const generation = pauseSceneSync()
     try {
-      const response = await fetch('/api/elements/clear', {
+      const response = await fetch(BOARD_BASE + '/api/elements/clear', {
         method: 'DELETE', signal: AbortSignal.timeout(10000)
       })
       if (!response.ok) throw new Error('Could not clear the saved canvas')
@@ -909,47 +940,31 @@ function App(): JSX.Element {
     }
   }
 
+  const syncDisabled = syncStatus === 'syncing' || !excalidrawAPI || !isConnected || sceneLoadStatus !== 'ready'
+  const clearDisabled = !isConnected || sceneLoadStatus !== 'ready'
+
+  const syncLabel = syncStatus === 'syncing' ? 'Syncing…'
+    : syncStatus === 'success' ? 'Synced'
+    : syncStatus === 'error' ? 'Sync failed'
+    : lastSyncTime ? `Last sync: ${formatSyncTime(lastSyncTime)}` : 'Not synced yet'
+
+  const renderTopRightUI = (): JSX.Element => (
+    <div className="top-right-ui">
+    <PagesMenu />
+    <CanvasToolbar
+      isConnected={isConnected}
+      syncStatus={syncStatus}
+      syncLabel={syncLabel}
+      syncDisabled={syncDisabled}
+      clearDisabled={clearDisabled}
+      onSync={() => void syncToBackend()}
+      onClear={() => void clearCanvas()}
+    />
+    </div>
+  )
+
   return (
     <div className="app" data-theme={theme}>
-      {/* Header */}
-      <div className="header">
-        <h1>Excalidraw Canvas</h1>
-        <div className="controls">
-          <div className="status">
-            <div className={`status-dot ${isConnected ? 'status-connected' : 'status-disconnected'}`}></div>
-            <span>{isConnected ? 'Connected' : 'Disconnected'}</span>
-          </div>
-
-          {/* Sync Controls */}
-          <div className="sync-controls">
-            <button
-              className={`btn-primary ${syncStatus === 'syncing' ? 'btn-loading' : ''}`}
-              onClick={() => void syncToBackend()}
-              disabled={syncStatus === 'syncing' || !excalidrawAPI || !isConnected || sceneLoadStatus !== 'ready'}
-            >
-              {syncStatus === 'syncing' && <span className="spinner"></span>}
-              {syncStatus === 'syncing' ? 'Syncing...' : 'Sync to Backend'}
-            </button>
-
-            {/* Sync Status */}
-            <div className="sync-status">
-              {syncStatus === 'success' && (
-                <span className="sync-success">✅ Synced</span>
-              )}
-              {syncStatus === 'error' && (
-                <span className="sync-error">❌ Sync Failed</span>
-              )}
-              {lastSyncTime && syncStatus === 'idle' && (
-                <span className="sync-time">
-                  Last sync: {formatSyncTime(lastSyncTime)}
-                </span>
-              )}
-            </div>
-          </div>
-
-          <button className="btn-secondary" onClick={clearCanvas} disabled={!isConnected || sceneLoadStatus !== 'ready'}>Clear Canvas</button>
-        </div>
-      </div>
 
       {sceneLoadStatus !== 'ready' && (
         <div className="scene-load-status" role={sceneLoadStatus === 'failed' ? 'alert' : 'status'}>
@@ -978,6 +993,7 @@ function App(): JSX.Element {
             // omits the theme and no theme prop is set (e.g. copy element link).
             theme={theme}
             UIOptions={UI_OPTIONS}
+            renderTopRightUI={renderTopRightUI}
             viewModeEnabled={sceneLoadStatus !== 'ready'}
             excalidrawAPI={(api: ExcalidrawAPIRefValue) => setExcalidrawAPI(api)}
             onChange={(_elements, appState) => {
